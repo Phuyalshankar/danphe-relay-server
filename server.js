@@ -134,7 +134,7 @@ server.on('upgrade', (req, socket) => {
   const toId = (u.searchParams.get('toId') || '').trim();
   const peerRec = peers.get(id);
   const myPubIp = peerRec ? peerRec.pubIp : (req.socket.remoteAddress || '');
-  mediaClients.set(id, { socket, pubIp: myPubIp, toIp, toId });
+  mediaClients.set(id, { socket, pubIp: myPubIp, toIp, toId, waitKey: false });
   console.log(`🎙️ [WAN MEDIA WS] ${id} (${myPubIp}) -> target=${toId || toIp}`);
 
   let buf = Buffer.alloc(0);
@@ -178,8 +178,21 @@ server.on('upgrade', (req, socket) => {
           if (cid === id) continue;
           const match = toId ? (cid === toId) : (c.pubIp === toIp || cid === toIp);
           if (match) {
-            // Latest-frame-wins on Video (ch=2): never let stale video frames delay Audio (ch=1)
-            if (ch === 2 && c.socket.writableLength > 131072) continue;
+            // GOP-safe latest-frame-wins on Video (ch=2): never drop CODEC_CONFIG (2) or KEY_FRAME (1),
+            // and never starve Audio (ch=1). If congested on P-frames, wait cleanly for next keyframe.
+            if (ch === 2) {
+              const vidFlags = payload.length >= 10 ? payload[9] : 0;
+              const isConfig = (vidFlags & 2) !== 0;
+              const isKey = (vidFlags & 1) !== 0;
+              if (c.socket.writableLength > 524288 && !isConfig && !isKey) {
+                c.waitKey = true;
+                continue;
+              }
+              if (c.waitKey) {
+                if (isKey) c.waitKey = false;
+                else if (!isConfig) continue;
+              }
+            }
             sendWsBinary(c.socket, payload);
           }
         }
