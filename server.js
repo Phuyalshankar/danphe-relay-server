@@ -34,6 +34,7 @@ const server = http.createServer((req, res) => {
 
   if (u.pathname === '/tx' && req.method === 'POST') {
     const toIp = (u.searchParams.get('toIp') || '').trim();
+    const toId = (u.searchParams.get('toId') || '').trim();
     const fromId = (u.searchParams.get('from') || '').trim();
     const fromPeer = peers.get(fromId);
     const fromIp = fromPeer ? fromPeer.pubIp : (req.socket.remoteAddress || '');
@@ -44,13 +45,15 @@ const server = http.createServer((req, res) => {
     });
     req.on('end', () => {
       const wire = body.trim();
-      if (wire && toIp) {
+      if (wire && (toId || toIp)) {
         for (const p of peers.values()) {
-          if (p.id !== fromId && (p.pubIp === toIp || p.id === toIp)) {
+          if (p.id === fromId) continue;
+          const match = toId ? (p.id === toId) : (p.pubIp === toIp || p.id === toIp);
+          if (match) {
             if (!inbox.has(p.id)) inbox.set(p.id, []);
             const q = inbox.get(p.id);
             if (q.length < 50) q.push({ fromIp, wire });
-            console.log(`📨 [WAN RELAY] ${fromId} -> ${p.id} (${toIp}): ${wire.slice(0, 48)}`);
+            console.log(`📨 [WAN RELAY] ${fromId} -> ${p.id} (${toId || toIp}): ${wire.slice(0, 48)}`);
           }
         }
       }
@@ -127,10 +130,11 @@ server.on('upgrade', (req, socket) => {
   );
   const id = (u.searchParams.get('id') || '').trim();
   const toIp = (u.searchParams.get('toIp') || '').trim();
+  const toId = (u.searchParams.get('toId') || '').trim();
   const peerRec = peers.get(id);
   const myPubIp = peerRec ? peerRec.pubIp : (req.socket.remoteAddress || '');
-  mediaClients.set(id, { socket, pubIp: myPubIp, toIp });
-  console.log(`🎙️ [WAN MEDIA WS] ${id} (${myPubIp}) -> target=${toIp}`);
+  mediaClients.set(id, { socket, pubIp: myPubIp, toIp, toId });
+  console.log(`🎙️ [WAN MEDIA WS] ${id} (${myPubIp}) -> target=${toId || toIp}`);
 
   let buf = Buffer.alloc(0);
   socket.on('data', chunk => {
@@ -170,7 +174,9 @@ server.on('upgrade', (req, socket) => {
           continue;
         }
         for (const [cid, c] of mediaClients.entries()) {
-          if (cid !== id && (c.pubIp === toIp || cid === toIp)) {
+          if (cid === id) continue;
+          const match = toId ? (cid === toId) : (c.pubIp === toIp || cid === toIp);
+          if (match) {
             // Latest-frame-wins on Video (ch=2): never let stale video frames delay Audio (ch=1)
             if (ch === 2 && c.socket.writableLength > 131072) continue;
             sendWsBinary(c.socket, payload);
