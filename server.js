@@ -138,6 +138,9 @@ server.on('upgrade', (req, socket) => {
   console.log(`🎙️ [WAN MEDIA WS] ${id} (${myPubIp}) -> target=${toId || toIp}`);
 
   let buf = Buffer.alloc(0);
+  let fragChunks = [];
+  let fragActive = false;
+  let fragBytes = 0;
   socket.on('data', chunk => {
     buf = Buffer.concat([buf, chunk]);
     if (buf.length > 2 * 1024 * 1024) {
@@ -145,6 +148,7 @@ server.on('upgrade', (req, socket) => {
       return;
     }
     while (buf.length >= 2) {
+      const fin = (buf[0] & 0x80) !== 0;
       const opcode = buf[0] & 0x0F;
       const masked = (buf[1] & 0x80) !== 0;
       let len = buf[1] & 0x7F;
@@ -159,7 +163,7 @@ server.on('upgrade', (req, socket) => {
       const need = off + (masked ? 4 : 0) + len;
       if (buf.length < need) break;
       let payload = buf.subarray(off + (masked ? 4 : 0), need);
-      if (masked) {
+      if (masked && len > 0) {
         const mask = buf.subarray(off, off + 4);
         const unmasked = Buffer.allocUnsafe(len);
         for (let i = 0; i < len; i++) unmasked[i] = payload[i] ^ mask[i & 3];
@@ -168,7 +172,26 @@ server.on('upgrade', (req, socket) => {
       buf = buf.subarray(need);
       if (opcode === 0x8) { socket.destroy(); break; }
       if (opcode === 0x9) { socket.write(Buffer.from([0x8A, 0])); continue; }
-      if (opcode === 0x2 && payload.length > 1) {
+      if (opcode === 0x2 && !fin) {
+        fragChunks = [payload];
+        fragBytes = payload.length;
+        fragActive = true;
+        continue;
+      }
+      if (opcode === 0x0 && fragActive) {
+        if (fragBytes + payload.length <= 262144) {
+          fragChunks.push(payload);
+          fragBytes += payload.length;
+        }
+        if (!fin) continue;
+        payload = Buffer.concat(fragChunks);
+        fragChunks = [];
+        fragBytes = 0;
+        fragActive = false;
+      } else if (opcode !== 0x2) {
+        continue;
+      }
+      if (payload.length > 1) {
         const ch = payload[0];
         if (ch === 0) {
           sendWsBinary(socket, payload);
