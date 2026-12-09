@@ -184,7 +184,7 @@ server.on('upgrade', (req, socket) => {
               const vidFlags = payload.length >= 10 ? payload[9] : 0;
               const isConfig = (vidFlags & 2) !== 0;
               const isKey = (vidFlags & 1) !== 0;
-              if (c.socket.writableLength > 131072 && !isConfig && !isKey) {
+              if (c.socket.writableLength > 65536 && !isConfig && !isKey) {
                 c.waitKey = true;
                 continue;
               }
