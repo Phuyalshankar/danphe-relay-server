@@ -68,17 +68,18 @@ const server = http.createServer((req, res) => {
     const name = (u.searchParams.get('name') || id).trim();
     const pubIp = (u.searchParams.get('pubIp') || '').trim();
     const pubPort = parseInt(u.searchParams.get('pubPort') || '0', 10) || 0;
+    const lanIp = (u.searchParams.get('lanIp') || '').trim();
     if (id && pubIp && pubPort > 0) {
       const old = peers.get(id);
-      peers.set(id, { id, name, pubIp, pubPort, updatedAt: Date.now() });
-      if (!old || old.pubIp !== pubIp || old.pubPort !== pubPort) {
-        console.log(`✅ [WAN REG] ${id} (${name}) -> ${pubIp}:${pubPort}`);
+      peers.set(id, { id, name, pubIp, pubPort, lanIp: lanIp || (old ? old.lanIp : ''), updatedAt: Date.now() });
+      if (!old || old.pubIp !== pubIp || old.pubPort !== pubPort || (lanIp && old.lanIp !== lanIp)) {
+        console.log(`✅ [WAN REG] ${id} (${name}) -> ${pubIp}:${pubPort}${lanIp ? ' lan=' + lanIp : ''}`);
       }
     }
     const list = [];
     for (const p of peers.values()) {
       if (p.id !== id) {
-        list.push(`${p.id}|${p.name}|${p.pubIp}|${p.pubPort}`);
+        list.push(`${p.id}|${p.name}|${p.pubIp}|${p.pubPort}|${p.lanIp || ''}`);
       }
     }
     const mail = inbox.get(id);
