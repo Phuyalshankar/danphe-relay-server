@@ -10,14 +10,16 @@ const http = require('http');
 const crypto = require('crypto');
 const { URL } = require('url');
 const { handleAdminHttp } = require('./admin_ui');
-const { handleQrHttp } = require('./qr_token');
+const { handleQrHttp, drainHostEvents } = require('./qr_token');
 
 const PORT = parseInt(process.env.PORT || '9096', 10);
 const TTL_MS = 45000;
+const WAIT_TIMEOUT_MS = 35000;
 const VIDEO_BACKLOG_LIMIT = 65536;
 const startedAt = Date.now();
 const peers = new Map(); // devId -> { id, name, pubIp, pubPort, lanIp, updatedAt }
 const inbox = new Map(); // devId -> Array<{ fromIp, wire, at }>
+const waiters = new Map(); // devId -> { res, timer, closed }
 const mediaClients = new Map(); // id -> { socket, pubIp, toIp, toId, waitKey, lastActive, txFrames, txBytes }
 const blockedIds = new Set();
 const recentEvents = [];
@@ -60,6 +62,41 @@ function getSnapshot() {
   };
 }
 
+function flushWaiterPayload(id) {
+  const out = [];
+  const mail = inbox.get(id);
+  if (mail && mail.length > 0) {
+    while (mail.length > 0) {
+      const m = mail.shift();
+      out.push(`M|${m.fromIp}|${m.wire}`);
+    }
+  }
+  const qrEvents = drainHostEvents(id);
+  for (const ev of qrEvents) {
+    out.push(`Q|${ev}`);
+  }
+  return out;
+}
+
+function finishWaiter(id, body) {
+  const w = waiters.get(id);
+  if (!w || w.closed) return;
+  w.closed = true;
+  clearTimeout(w.timer);
+  waiters.delete(id);
+  if (!w.res.headersSent) {
+    w.res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+    w.res.end(body || '');
+  }
+}
+
+function notifyWaiter(id) {
+  const w = waiters.get(id);
+  if (!w || w.closed) return;
+  const lines = flushWaiterPayload(id);
+  if (lines.length > 0) finishWaiter(id, lines.join('\n'));
+}
+
 function applyAction(action, id) {
   if (action === 'kick' && id) {
     const c = mediaClients.get(id);
@@ -72,6 +109,7 @@ function applyAction(action, id) {
     blockedIds.add(id);
     peers.delete(id);
     inbox.delete(id);
+    finishWaiter(id, '');
     const c = mediaClients.get(id);
     if (c && c.socket && !c.socket.destroyed) c.socket.destroy();
     mediaClients.delete(id);
@@ -131,11 +169,59 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  if (handleQrHttp(req, res, { u, peers, logEvent })) return;
+  if (handleQrHttp(req, res, { u, peers, logEvent, onHostEvent: (host) => notifyWaiter(host) })) return;
 
   if (u.pathname === '/' || u.pathname === '/health') {
     res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-    return res.end(`OK ${peers.size} peers ${mediaClients.size} media\n`);
+    return res.end(`OK ${peers.size} peers ${mediaClients.size} media ${waiters.size} wait\n`);
+  }
+
+  if (u.pathname === '/wait') {
+    const id = (u.searchParams.get('id') || '').trim();
+    if (!id) {
+      res.writeHead(400, { 'Content-Type': 'text/plain' });
+      return res.end('Missing id');
+    }
+    if (blockedIds.has(id)) {
+      res.writeHead(403, { 'Content-Type': 'text/plain' });
+      return res.end('Blocked');
+    }
+    const name = (u.searchParams.get('name') || id).trim();
+    const lanIp = (u.searchParams.get('lanIp') || '').trim();
+    const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+    const clientIp = (fwd || req.socket.remoteAddress || '').replace(/^::ffff:/, '');
+    const old = peers.get(id);
+    peers.set(id, {
+      id,
+      name,
+      pubIp: (old && old.pubIp) || clientIp,
+      pubPort: (old && old.pubPort) || 0,
+      lanIp: lanIp || (old ? old.lanIp : ''),
+      updatedAt: Date.now()
+    });
+    const immediate = flushWaiterPayload(id);
+    if (immediate.length > 0) {
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+      return res.end(immediate.join('\n'));
+    }
+    finishWaiter(id, '');
+    const timer = setTimeout(() => {
+      const cur = peers.get(id);
+      if (cur) cur.updatedAt = Date.now();
+      finishWaiter(id, '');
+    }, WAIT_TIMEOUT_MS);
+    const entry = { res, timer, closed: false };
+    waiters.set(id, entry);
+    const cleanup = () => {
+      if (waiters.get(id) === entry) {
+        entry.closed = true;
+        clearTimeout(entry.timer);
+        waiters.delete(id);
+      }
+    };
+    req.on('close', cleanup);
+    res.on('close', cleanup);
+    return;
   }
 
   if (u.pathname === '/tx' && req.method === 'POST') {
@@ -163,6 +249,7 @@ const server = http.createServer(async (req, res) => {
             if (!inbox.has(p.id)) inbox.set(p.id, []);
             const q = inbox.get(p.id);
             if (q.length < 50) q.push({ fromIp, wire, at: Date.now() });
+            notifyWaiter(p.id);
             console.log(`📨 [WAN RELAY] ${fromId} -> ${p.id} (${toId || toIp}): ${wire.slice(0, 48)}`);
           }
         }

@@ -206,6 +206,7 @@ const QUEUE_TTL_MS = 24 * 60 * 60 * 1000;
 const EVENT_TTL_MS = 120 * 1000;
 const queues = new Map(); // `${host}|${zoneLower}` -> { host, zone, serving, issued, updatedAt }
 const hostEvents = new Map(); // host -> Array<{ line, at }>
+let hostEventListener = null;
 
 function cleanHost(raw) {
   return String(raw || '').trim() || 'default';
@@ -236,6 +237,16 @@ function pushHostEvent(host, line) {
   const arr = hostEvents.get(h);
   arr.push({ line, at: Date.now() });
   if (arr.length > 120) arr.shift();
+  if (hostEventListener) hostEventListener(h, line);
+}
+
+function drainHostEvents(host) {
+  const h = cleanHost(host);
+  const arr = hostEvents.get(h);
+  if (!arr || arr.length === 0) return [];
+  const out = [];
+  while (arr.length > 0) out.push(arr.shift().line);
+  return out;
 }
 
 function pruneQrState() {
@@ -845,7 +856,8 @@ function writeCorsText(res, code, contentType, body) {
 
 function handleQrHttp(req, res, ctx) {
   pruneQrState();
-  const { u, peers, logEvent } = ctx;
+  const { u, peers, logEvent, onHostEvent } = ctx;
+  if (typeof onHostEvent === 'function') hostEventListener = onHostEvent;
   const p = u.pathname;
 
   if (req.method === 'OPTIONS' && p.startsWith('/siso/')) {
@@ -983,12 +995,7 @@ function handleQrHttp(req, res, ctx) {
   }
 
   if (p === '/siso/pull') {
-    const host = cleanHost(u.searchParams.get('host'));
-    const out = [];
-    const arr = hostEvents.get(host);
-    if (arr && arr.length > 0) {
-      while (arr.length > 0) out.push(arr.shift().line);
-    }
+    const out = drainHostEvents(u.searchParams.get('host'));
     writeCorsText(res, 200, 'text/plain; charset=utf-8', out.join('\n'));
     return true;
   }
@@ -996,4 +1003,4 @@ function handleQrHttp(req, res, ctx) {
   return false;
 }
 
-module.exports = { handleQrHttp, toQrSvg };
+module.exports = { handleQrHttp, toQrSvg, drainHostEvents };
