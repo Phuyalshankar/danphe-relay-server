@@ -10,6 +10,7 @@ const http = require('http');
 const crypto = require('crypto');
 const { URL } = require('url');
 const { handleAdminHttp } = require('./admin_ui');
+const { handleQrHttp } = require('./qr_token');
 
 const PORT = parseInt(process.env.PORT || '9096', 10);
 const TTL_MS = 45000;
@@ -129,6 +130,8 @@ const server = http.createServer(async (req, res) => {
     }
     return;
   }
+
+  if (handleQrHttp(req, res, { u, peers, logEvent })) return;
 
   if (u.pathname === '/' || u.pathname === '/health') {
     res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
