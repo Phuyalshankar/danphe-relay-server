@@ -10,7 +10,8 @@ const http = require('http');
 const crypto = require('crypto');
 const { URL } = require('url');
 const { handleAdminHttp } = require('./admin_ui');
-const { handleQrHttp, drainHostEvents } = require('./qr_token');
+const { handleQrHttp, drainHostEvents, syncQueueState } = require('./qr_token');
+const { createBusRouter } = require('./bus_ws');
 
 const PORT = parseInt(process.env.PORT || '9096', 10);
 const TTL_MS = 45000;
@@ -24,6 +25,15 @@ const mediaClients = new Map(); // id -> { socket, pubIp, toIp, toId, waitKey, l
 const blockedIds = new Set();
 const recentEvents = [];
 const stats = { relayedBytes: 0, relayedFrames: 0 };
+const busRouter = createBusRouter({
+  peers,
+  inbox,
+  blockedIds,
+  sendWsBinary,
+  logEvent,
+  syncQrFromPhone: syncQueueState,
+  drainHostEvents
+});
 
 function logEvent(msg) {
   const ts = new Date().toISOString().slice(11, 19);
@@ -131,6 +141,11 @@ function applyAction(action, id) {
 
 function prune() {
   const now = Date.now();
+  for (const [bid, b] of busRouter.busClients.entries()) {
+    if (!b || !b.socket || b.socket.destroyed) { busRouter.busClients.delete(bid); continue; }
+    const p = peers.get(bid);
+    if (p) p.updatedAt = now;
+  }
   for (const [k, v] of peers.entries()) {
     if (now - v.updatedAt > TTL_MS) peers.delete(k);
   }
@@ -169,11 +184,19 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  if (handleQrHttp(req, res, { u, peers, logEvent, onHostEvent: (host) => notifyWaiter(host) })) return;
+  if (handleQrHttp(req, res, {
+    u,
+    peers,
+    logEvent,
+    onHostEvent: (host, line) => {
+      if (busRouter.pushQrToHost(host, line)) drainHostEvents(host);
+      else notifyWaiter(host);
+    }
+  })) return;
 
   if (u.pathname === '/' || u.pathname === '/health') {
     res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-    return res.end(`OK ${peers.size} peers ${mediaClients.size} media ${waiters.size} wait\n`);
+    return res.end(`OK ${peers.size} peers ${mediaClients.size} media ${waiters.size} wait ${busRouter.busClients.size} bus\n`);
   }
 
   if (u.pathname === '/wait') {
@@ -246,10 +269,12 @@ const server = http.createServer(async (req, res) => {
           if (p.id === fromId) continue;
           const match = toId ? (p.id === toId) : (p.pubIp === toIp || p.id === toIp);
           if (match) {
-            if (!inbox.has(p.id)) inbox.set(p.id, []);
-            const q = inbox.get(p.id);
-            if (q.length < 50) q.push({ fromIp, wire, at: Date.now() });
-            notifyWaiter(p.id);
+            if (!busRouter.pushSigToPeer(p.id, fromIp, wire)) {
+              if (!inbox.has(p.id)) inbox.set(p.id, []);
+              const q = inbox.get(p.id);
+              if (q.length < 50) q.push({ fromIp, wire, at: Date.now() });
+              notifyWaiter(p.id);
+            }
             console.log(`📨 [WAN RELAY] ${fromId} -> ${p.id} (${toId || toIp}): ${wire.slice(0, 48)}`);
           }
         }
@@ -343,6 +368,7 @@ function forwardToClient(c, ch, payload) {
 
 server.on('upgrade', (req, socket) => {
   const u = new URL(req.url, `http://127.0.0.1:${PORT}`);
+  if (u.pathname === '/bus') return busRouter.handleUpgrade(req, socket, u);
   if (u.pathname !== '/media') return socket.destroy();
   const id = (u.searchParams.get('id') || '').trim();
   if (blockedIds.has(id)) {

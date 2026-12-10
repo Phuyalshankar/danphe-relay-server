@@ -249,6 +249,14 @@ function drainHostEvents(host) {
   return out;
 }
 
+function syncQueueState(host, zone, serving, issued, isReset) {
+  const q = getOrCreateQueue(host, zone);
+  q.serving = Math.max(0, serving | 0);
+  q.issued = isReset ? Math.max(0, issued | 0) : Math.max(q.issued, issued | 0);
+  q.updatedAt = Date.now();
+  return q;
+}
+
 function pruneQrState() {
   const now = Date.now();
   for (const [k, q] of queues.entries()) {
@@ -1003,4 +1011,4 @@ function handleQrHttp(req, res, ctx) {
   return false;
 }
 
-module.exports = { handleQrHttp, toQrSvg, drainHostEvents };
+module.exports = { handleQrHttp, toQrSvg, drainHostEvents, syncQueueState };
