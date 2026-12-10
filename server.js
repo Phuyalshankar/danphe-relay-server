@@ -170,6 +170,7 @@ server.on('upgrade', (req, socket) => {
     .update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11')
     .digest('base64');
   socket.setNoDelay(true);
+  socket.setKeepAlive(true, 30000);
   socket.write(
     'HTTP/1.1 101 Switching Protocols\r\n' +
     'Upgrade: websocket\r\n' +
@@ -177,10 +178,16 @@ server.on('upgrade', (req, socket) => {
     `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
   );
 
+  const prevMedia = serverBus.mediaClients.get(id);
+  if (prevMedia && prevMedia.socket && prevMedia.socket !== socket && !prevMedia.socket.destroyed) {
+    prevMedia.socket.destroy();
+  }
+
   const toIp = (u.searchParams.get('toIp') || '').trim();
   const toId = (u.searchParams.get('toId') || '').trim();
+  const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
   const peerRec = serverBus.peers.get(id);
-  const myPubIp = peerRec ? peerRec.pubIp : (req.socket.remoteAddress || '');
+  const myPubIp = (fwd || (peerRec ? peerRec.pubIp : req.socket.remoteAddress) || '').replace(/^::ffff:/, '');
   const slot = peerRec ? peerRec.slot : serverBus.allocSlot(id);
   const clientRec = { id, slot, socket, pubIp: myPubIp, toIp, toId, waitKey: false, lastActive: Date.now(), txFrames: 0, txBytes: 0 };
   serverBus.mediaClients.set(id, clientRec);
@@ -249,7 +256,7 @@ server.on('upgrade', (req, socket) => {
       if (payload.length > 1) {
         const ch = payload[0];
         if (ch === 0) { sendWsBinary(socket, payload); continue; }
-        serverBus.tx(REG_MEDIA_FRAME, ch, payload.length, { fromId: id, toId, toIp, payload });
+        serverBus.forwardMediaDirect(id, ch, payload, toId, toIp);
       }
     }
   });

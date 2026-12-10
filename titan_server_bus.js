@@ -328,6 +328,19 @@ class TitanServerBus {
     return false;
   }
 
+  forwardMediaDirect(fromId, ch, payload, toId, toIp) {
+    if (toId) {
+      const direct = this.mediaClients.get(toId);
+      if (direct && toId !== fromId) this._forwardMediaClient(direct, ch, payload);
+      return;
+    }
+    for (const [cid, c] of this.mediaClients.entries()) {
+      if (cid !== fromId && (c.pubIp === toIp || cid === toIp)) {
+        this._forwardMediaClient(c, ch, payload);
+      }
+    }
+  }
+
   _forwardMediaClient(c, ch, payload) {
     if (!c || !c.socket || c.socket.destroyed) return;
     if (ch === 2) {
@@ -347,7 +360,6 @@ class TitanServerBus {
     c.txBytes = (c.txBytes || 0) + payload.length;
     this.stats.relayedFrames++;
     this.stats.relayedBytes += payload.length;
-    this.tx(REG_STATS_BYTES, 0, this.stats.relayedFrames);
     sendWsBinary(c.socket, payload);
   }
 
