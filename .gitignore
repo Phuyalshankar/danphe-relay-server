@@ -1,3 +1,7 @@
 node_modules/
 .env
 *.log
+service-account.json
+.fcm_tokens.json
+*-firebase-adminsdk-*.json
+danphe-native-*.json

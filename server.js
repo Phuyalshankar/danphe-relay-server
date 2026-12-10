@@ -10,6 +10,7 @@ const crypto = require('crypto');
 const { URL } = require('url');
 const { handleAdminHttp } = require('./admin_ui');
 const { handleQrHttp, drainHostEvents, syncQueueState } = require('./qr_token');
+const { FcmDoorbell } = require('./fcm_doorbell');
 const {
   TitanServerBus,
   WsSlabBuffer,
@@ -25,6 +26,8 @@ const WAIT_TIMEOUT_MS = 35000;
 const serverBus = new TitanServerBus();
 serverBus.drainHostEvents = drainHostEvents;
 serverBus.syncQrFromPhone = syncQueueState;
+const fcmDoorbell = new FcmDoorbell((m) => serverBus.logEvent(m));
+serverBus.fcmDoorbell = fcmDoorbell;
 
 setInterval(() => serverBus.prune(), 15000).unref();
 
@@ -56,10 +59,28 @@ const server = http.createServer(async (req, res) => {
   })) return;
 
   if (u.pathname === '/' || u.pathname === '/health') {
+    const fcmState = fcmDoorbell.isConfigured() ? `ready(${fcmDoorbell.tokens.size})` : 'off';
     res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
     return res.end(
-      `OK ${serverBus.peers.size} peers ${serverBus.mediaClients.size} media ${serverBus.waiters.size} wait ${serverBus.busClients.size} bus\n`
+      `OK ${serverBus.peers.size} peers ${serverBus.mediaClients.size} media ${serverBus.waiters.size} wait ${serverBus.busClients.size} bus fcm=${fcmState}\n`
     );
+  }
+
+  if (u.pathname === '/fcm' && req.method === 'POST') {
+    const id = (u.searchParams.get('id') || '').trim();
+    const qTok = (u.searchParams.get('token') || '').trim();
+    let body = '';
+    req.on('data', c => {
+      body += c;
+      if (body.length > 4096) req.destroy();
+    });
+    req.on('end', () => {
+      const tok = qTok || body.trim();
+      const ok = serverBus.registerFcmToken(id, tok);
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end(ok ? 'OK' : 'IGNORED');
+    });
+    return;
   }
 
   if (u.pathname === '/wait') {

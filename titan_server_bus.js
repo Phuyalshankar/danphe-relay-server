@@ -27,6 +27,7 @@ const OP_SIG   = 0x02;
 const OP_PEERS = 0x03;
 const OP_QR    = 0x04;
 const OP_PING  = 0x05;
+const OP_FCM   = 0x06;
 
 function computeRollingToken(epochSec = Math.floor(Date.now() / 1000)) {
   return (((TITAN_SHIELD_SEED ^ (epochSec & 0xFFFF)) * 109 + 89) & 0xFF);
@@ -157,9 +158,10 @@ class TitanServerBus {
     this.recentEvents = [];
     this.stats = { relayedBytes: 0, relayedFrames: 0 };
 
-    // Optional hooks wired by qr_token.js & bus
+    // Optional hooks wired by qr_token.js, bus & fcm_doorbell.js
     this.drainHostEvents = () => [];
     this.syncQrFromPhone = null;
+    this.fcmDoorbell = null;
 
     this._installRegisterHandlers();
   }
@@ -357,30 +359,49 @@ class TitanServerBus {
     return out;
   }
 
+  registerFcmToken(devId, token) {
+    if (this.fcmDoorbell) return this.fcmDoorbell.registerToken(devId, token);
+    return false;
+  }
+
   _deliverSignalToPeer(peer, fromIp, wire) {
     const c = this.busClients.get(peer.id);
-    if (c && c.socket && !c.socket.destroyed) {
-      const gate = gateCodeForWire(wire);
+    const gate = gateCodeForWire(wire);
+    const online = Boolean(c && c.socket && !c.socket.destroyed);
+    const senderId = wireSenderId(wire);
+    if (online) {
       if (gate > 0) this.tx(REG_GATE_PULSE, gate, gate, c);
       sendWsBinary(c.socket, buildSisoFrame(OP_SIG, `${fromIp}|${wire}`));
-      return true;
+    } else {
+      this._queueInboxSignal(peer.id, fromIp, wire);
+      this.notifyWaiter(peer.id);
     }
-    this._queueInboxSignal(peer.id, fromIp, wire);
-    this.notifyWaiter(peer.id);
-    return false;
+    if (this.fcmDoorbell && gate > 0) {
+      const staleSocket = !online || (Date.now() - (c.updatedAt || 0) > 15000);
+      const mustWake = !online || staleSocket || gate === 1 || gate === 5 || gate === 7 ||
+        (gate === 9 && this.fcmDoorbell.hadRecentCallPush(peer.id));
+      if (mustWake) {
+        this.fcmDoorbell.sendDoorbell(peer.id, { kind: 'SIG', gate, fromIp, fromDev: senderId, wire });
+      }
+    }
+    return online;
   }
 
   pushQrEvent(hostId, line) {
     const c = this.busClients.get(hostId);
-    if (c && c.socket && !c.socket.destroyed) {
-      const gate = line.startsWith('B|') ? 5 : 6;
+    const gate = line.startsWith('B|') ? 5 : 6;
+    const online = Boolean(c && c.socket && !c.socket.destroyed);
+    if (online) {
       this.tx(REG_GATE_PULSE, gate, gate, c);
       sendWsBinary(c.socket, buildSisoFrame(OP_QR, line));
       this.drainHostEvents(hostId);
-      return true;
+    } else {
+      this.notifyWaiter(hostId);
     }
-    this.notifyWaiter(hostId);
-    return false;
+    if (this.fcmDoorbell && (!online || gate === 5)) {
+      this.fcmDoorbell.sendDoorbell(hostId, { kind: 'QR', gate, fromIp: '', fromDev: hostId, wire: line });
+    }
+    return online;
   }
 
   forwardMediaDirect(fromId, ch, payload, toId, toIp) {
@@ -529,6 +550,7 @@ module.exports = {
   OP_PEERS,
   OP_QR,
   OP_PING,
+  OP_FCM,
   computeRollingToken,
   buildShieldGatePulse,
   buildSisoFrame,

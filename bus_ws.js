@@ -15,6 +15,7 @@ const {
   OP_PEERS,
   OP_QR,
   OP_PING,
+  OP_FCM,
   computeRollingToken,
   buildShieldGatePulse,
   buildSisoFrame,
@@ -55,7 +56,9 @@ function handleBusUpgrade(serverBus, req, socket, u) {
   const name = (u.searchParams.get('name') || id).trim();
   const pubPort = parseInt(u.searchParams.get('pubPort') || '0', 10) || 0;
   const lanIp = (u.searchParams.get('lanIp') || '').trim();
+  const qFcm = (u.searchParams.get('fcm') || '').trim();
   const peer = serverBus.upsertPeer(id, { name, pubIp: myPubIp, pubPort, lanIp });
+  if (qFcm) serverBus.registerFcmToken(id, qFcm);
 
   const rec = { id, slot: peer.slot, socket, pubIp: myPubIp, updatedAt: Date.now() };
   serverBus.busClients.set(id, rec);
@@ -153,6 +156,8 @@ function handleBusUpgrade(serverBus, req, socket, u) {
         if (p[0] === 'SYNC' && serverBus.syncQrFromPhone) {
           serverBus.syncQrFromPhone(id, p[1] || 'OPD-1', parseInt(p[2] || '0', 10) || 0, parseInt(p[3] || '0', 10) || 0, p[4] === '1');
         }
+      } else if (op === OP_FCM) {
+        if (text.trim()) serverBus.registerFcmToken(id, text.trim());
       }
     }
   });
