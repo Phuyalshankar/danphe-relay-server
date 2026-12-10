@@ -9,23 +9,126 @@
 const http = require('http');
 const crypto = require('crypto');
 const { URL } = require('url');
+const { handleAdminHttp } = require('./admin_ui');
 
 const PORT = parseInt(process.env.PORT || '9096', 10);
 const TTL_MS = 45000;
-const peers = new Map(); // devId -> { id, name, pubIp, pubPort, updatedAt }
-const inbox = new Map(); // devId -> Array<{ fromIp, wire }>
-const mediaClients = new Map(); // id -> { socket, pubIp, toIp }
+const VIDEO_BACKLOG_LIMIT = 65536;
+const startedAt = Date.now();
+const peers = new Map(); // devId -> { id, name, pubIp, pubPort, lanIp, updatedAt }
+const inbox = new Map(); // devId -> Array<{ fromIp, wire, at }>
+const mediaClients = new Map(); // id -> { socket, pubIp, toIp, toId, waitKey, lastActive, txFrames, txBytes }
+const blockedIds = new Set();
+const recentEvents = [];
+const stats = { relayedBytes: 0, relayedFrames: 0 };
+
+function logEvent(msg) {
+  const ts = new Date().toISOString().slice(11, 19);
+  recentEvents.unshift({ ts, msg });
+  if (recentEvents.length > 50) recentEvents.length = 50;
+}
+
+function getSnapshot() {
+  const now = Date.now();
+  return {
+    stats: {
+      uptimeMs: now - startedAt,
+      relayedBytes: stats.relayedBytes,
+      relayedFrames: stats.relayedFrames
+    },
+    peers: Array.from(peers.values()).map(p => ({
+      id: p.id,
+      name: p.name,
+      pubIp: p.pubIp,
+      pubPort: p.pubPort,
+      lanIp: p.lanIp || '',
+      ageMs: now - p.updatedAt
+    })),
+    media: Array.from(mediaClients.entries()).map(([id, c]) => ({
+      id,
+      pubIp: c.pubIp,
+      toId: c.toId || '',
+      toIp: c.toIp || '',
+      writableLength: c.socket ? c.socket.writableLength : 0,
+      waitKey: Boolean(c.waitKey),
+      txFrames: c.txFrames || 0,
+      txBytes: c.txBytes || 0
+    })),
+    blocked: Array.from(blockedIds),
+    events: recentEvents
+  };
+}
+
+function applyAction(action, id) {
+  if (action === 'kick' && id) {
+    const c = mediaClients.get(id);
+    if (c && c.socket && !c.socket.destroyed) c.socket.destroy();
+    mediaClients.delete(id);
+    logEvent(`KICK media ${id}`);
+    return true;
+  }
+  if (action === 'block' && id) {
+    blockedIds.add(id);
+    peers.delete(id);
+    inbox.delete(id);
+    const c = mediaClients.get(id);
+    if (c && c.socket && !c.socket.destroyed) c.socket.destroy();
+    mediaClients.delete(id);
+    logEvent(`BLOCK device ${id}`);
+    return true;
+  }
+  if (action === 'unblock' && id) {
+    blockedIds.delete(id);
+    logEvent(`UNBLOCK device ${id}`);
+    return true;
+  }
+  if (action === 'clear_inbox') {
+    inbox.clear();
+    logEvent('CLEARED inbox queue');
+    return true;
+  }
+  return false;
+}
 
 function prune() {
   const now = Date.now();
   for (const [k, v] of peers.entries()) {
     if (now - v.updatedAt > TTL_MS) peers.delete(k);
   }
+  for (const [k, mail] of inbox.entries()) {
+    if (!mail || mail.length === 0) { inbox.delete(k); continue; }
+    while (mail.length > 0 && mail[0].at && (now - mail[0].at > TTL_MS)) mail.shift();
+    if (mail.length === 0) inbox.delete(k);
+  }
+  for (const [cid, c] of mediaClients.entries()) {
+    if (!c || !c.socket || c.socket.destroyed || (now - (c.lastActive || 0) > 35000)) {
+      if (c && c.socket && !c.socket.destroyed) c.socket.destroy();
+      mediaClients.delete(cid);
+    }
+  }
 }
 
-const server = http.createServer((req, res) => {
+setInterval(prune, 15000).unref();
+
+const server = http.createServer(async (req, res) => {
   prune();
   const u = new URL(req.url, `http://127.0.0.1:${PORT}`);
+
+  try {
+    const adminRes = await handleAdminHttp(req, res, {
+      pathname: u.pathname,
+      logEvent,
+      getSnapshot,
+      applyAction
+    });
+    if (adminRes !== null) return;
+  } catch (err) {
+    if (!res.headersSent) {
+      res.writeHead(400, { 'Content-Type': 'text/plain' });
+      res.end(err.message || 'Bad Request');
+    }
+    return;
+  }
 
   if (u.pathname === '/' || u.pathname === '/health') {
     res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -36,6 +139,10 @@ const server = http.createServer((req, res) => {
     const toIp = (u.searchParams.get('toIp') || '').trim();
     const toId = (u.searchParams.get('toId') || '').trim();
     const fromId = (u.searchParams.get('from') || '').trim();
+    if (blockedIds.has(fromId)) {
+      res.writeHead(403, { 'Content-Type': 'text/plain' });
+      return res.end('Blocked');
+    }
     const fromPeer = peers.get(fromId);
     const fromIp = fromPeer ? fromPeer.pubIp : (req.socket.remoteAddress || '');
     let body = '';
@@ -52,7 +159,7 @@ const server = http.createServer((req, res) => {
           if (match) {
             if (!inbox.has(p.id)) inbox.set(p.id, []);
             const q = inbox.get(p.id);
-            if (q.length < 50) q.push({ fromIp, wire });
+            if (q.length < 50) q.push({ fromIp, wire, at: Date.now() });
             console.log(`📨 [WAN RELAY] ${fromId} -> ${p.id} (${toId || toIp}): ${wire.slice(0, 48)}`);
           }
         }
@@ -65,6 +172,10 @@ const server = http.createServer((req, res) => {
 
   if (u.pathname === '/reg') {
     const id = (u.searchParams.get('id') || '').trim();
+    if (blockedIds.has(id)) {
+      res.writeHead(403, { 'Content-Type': 'text/plain' });
+      return res.end('Blocked');
+    }
     const name = (u.searchParams.get('name') || id).trim();
     const pubIp = (u.searchParams.get('pubIp') || '').trim();
     const pubPort = parseInt(u.searchParams.get('pubPort') || '0', 10) || 0;
@@ -73,7 +184,9 @@ const server = http.createServer((req, res) => {
       const old = peers.get(id);
       peers.set(id, { id, name, pubIp, pubPort, lanIp: lanIp || (old ? old.lanIp : ''), updatedAt: Date.now() });
       if (!old || old.pubIp !== pubIp || old.pubPort !== pubPort || (lanIp && old.lanIp !== lanIp)) {
-        console.log(`✅ [WAN REG] ${id} (${name}) -> ${pubIp}:${pubPort}${lanIp ? ' lan=' + lanIp : ''}`);
+        const msg = `WAN REG ${id} (${name}) -> ${pubIp}:${pubPort}${lanIp ? ' lan=' + lanIp : ''}`;
+        logEvent(msg);
+        console.log(`✅ [${msg}]`);
       }
     }
     const list = [];
@@ -110,12 +223,42 @@ function sendWsBinary(sock, payload) {
     hdr = Buffer.allocUnsafe(10);
     hdr[0] = 0x82; hdr[1] = 127; hdr.writeUInt32BE(0, 2); hdr.writeUInt32BE(len, 6);
   }
-  sock.write(Buffer.concat([hdr, payload]));
+  sock.cork();
+  sock.write(hdr);
+  sock.write(payload);
+  sock.uncork();
+}
+
+function forwardToClient(c, ch, payload) {
+  if (!c || !c.socket || c.socket.destroyed) return;
+  if (ch === 2) {
+    const vidFlags = payload.length >= 10 ? payload[9] : 0;
+    const isConfig = (vidFlags & 2) !== 0;
+    const isKey = (vidFlags & 1) !== 0;
+    if (c.socket.writableLength > VIDEO_BACKLOG_LIMIT && !isConfig && !isKey) {
+      c.waitKey = true;
+      return;
+    }
+    if (c.waitKey) {
+      if (isKey) c.waitKey = false;
+      else if (!isConfig) return;
+    }
+  }
+  c.txFrames = (c.txFrames || 0) + 1;
+  c.txBytes = (c.txBytes || 0) + payload.length;
+  stats.relayedFrames++;
+  stats.relayedBytes += payload.length;
+  sendWsBinary(c.socket, payload);
 }
 
 server.on('upgrade', (req, socket) => {
   const u = new URL(req.url, `http://127.0.0.1:${PORT}`);
   if (u.pathname !== '/media') return socket.destroy();
+  const id = (u.searchParams.get('id') || '').trim();
+  if (blockedIds.has(id)) {
+    socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+    return socket.destroy();
+  }
   const key = req.headers['sec-websocket-key'];
   if (!key) return socket.destroy();
   const accept = crypto
@@ -129,12 +272,13 @@ server.on('upgrade', (req, socket) => {
     'Connection: Upgrade\r\n' +
     `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
   );
-  const id = (u.searchParams.get('id') || '').trim();
   const toIp = (u.searchParams.get('toIp') || '').trim();
   const toId = (u.searchParams.get('toId') || '').trim();
   const peerRec = peers.get(id);
   const myPubIp = peerRec ? peerRec.pubIp : (req.socket.remoteAddress || '');
-  mediaClients.set(id, { socket, pubIp: myPubIp, toIp, toId, waitKey: false });
+  const clientRec = { socket, pubIp: myPubIp, toIp, toId, waitKey: false, lastActive: Date.now(), txFrames: 0, txBytes: 0 };
+  mediaClients.set(id, clientRec);
+  logEvent(`MEDIA WS ${id} (${myPubIp}) -> ${toId || toIp || 'unknown'}`);
   console.log(`🎙️ [WAN MEDIA WS] ${id} (${myPubIp}) -> target=${toId || toIp}`);
 
   let buf = Buffer.alloc(0);
@@ -142,6 +286,7 @@ server.on('upgrade', (req, socket) => {
   let fragActive = false;
   let fragBytes = 0;
   socket.on('data', chunk => {
+    clientRec.lastActive = Date.now();
     buf = Buffer.concat([buf, chunk]);
     if (buf.length > 2 * 1024 * 1024) {
       socket.destroy();
@@ -197,26 +342,13 @@ server.on('upgrade', (req, socket) => {
           sendWsBinary(socket, payload);
           continue;
         }
-        for (const [cid, c] of mediaClients.entries()) {
-          if (cid === id) continue;
-          const match = toId ? (cid === toId) : (c.pubIp === toIp || cid === toIp);
-          if (match) {
-            // GOP-safe latest-frame-wins on Video (ch=2): never drop CODEC_CONFIG (2) or KEY_FRAME (1),
-            // and never starve Audio (ch=1). If congested on P-frames, wait cleanly for next keyframe.
-            if (ch === 2) {
-              const vidFlags = payload.length >= 10 ? payload[9] : 0;
-              const isConfig = (vidFlags & 2) !== 0;
-              const isKey = (vidFlags & 1) !== 0;
-              if (c.socket.writableLength > 196608 && !isConfig && !isKey) {
-                c.waitKey = true;
-                continue;
-              }
-              if (c.waitKey) {
-                if (isKey) c.waitKey = false;
-                else if (!isConfig) continue;
-              }
-            }
-            sendWsBinary(c.socket, payload);
+        if (toId) {
+          const direct = mediaClients.get(toId);
+          if (direct && toId !== id) forwardToClient(direct, ch, payload);
+        } else {
+          for (const [cid, c] of mediaClients.entries()) {
+            if (cid === id) continue;
+            if (c.pubIp === toIp || cid === toIp) forwardToClient(c, ch, payload);
           }
         }
       }
