@@ -8,6 +8,7 @@
 
 const TITAN_SHIELD_SEED = 0xA596;
 const TTL_MS = 45000;
+const INVITE_TTL_MS = 20000;
 const VIDEO_BACKLOG_LIMIT = 65536;
 
 // Server-Side 16-bit Register Addresses
@@ -68,6 +69,21 @@ function gateCodeForWire(wire) {
   if (wire.includes('BELL_ALERT')) return 5;
   if (wire.includes('MEET_LIVE') || wire.includes('MEET_JOIN') || wire.includes('MEET_RING')) return 7;
   return 0;
+}
+
+function isCallInviteWire(wire) {
+  return Boolean(wire && (wire.includes('CALL_INVITE') || wire.includes('DANPHE_CALL|RING')));
+}
+
+function isCallEndWire(wire) {
+  return Boolean(wire && (wire.includes('CALL_END') || wire.includes('CALL_REJECT') || wire.includes('CALL_BUSY')));
+}
+
+function wireSenderId(wire) {
+  if (!wire) return '';
+  const p = wire.split('|');
+  if (p[0] === 'SIG' && p.length >= 4) return p[3].trim();
+  return p.length >= 2 ? p[1].trim() : '';
 }
 
 function sendWsBinary(sock, payload) {
@@ -300,6 +316,47 @@ class TitanServerBus {
     });
   }
 
+  _queueInboxSignal(peerId, fromIp, wire) {
+    if (!this.inbox.has(peerId)) this.inbox.set(peerId, []);
+    const q = this.inbox.get(peerId);
+    const now = Date.now();
+    const senderId = wireSenderId(wire);
+    for (let i = q.length - 1; i >= 0; i--) {
+      if (now - q[i].at > (q[i].ttlMs || TTL_MS)) q.splice(i, 1);
+    }
+    if (isCallEndWire(wire)) {
+      for (let i = q.length - 1; i >= 0; i--) {
+        if (isCallInviteWire(q[i].wire) &&
+            ((senderId && q[i].senderId === senderId) || q[i].fromIp === fromIp || !senderId)) {
+          q.splice(i, 1);
+        }
+      }
+      this.logEvent(`INBOX purge invite on end (${senderId || fromIp} -> ${peerId})`);
+    } else if (isCallInviteWire(wire)) {
+      for (let i = q.length - 1; i >= 0; i--) {
+        if (isCallInviteWire(q[i].wire) &&
+            ((senderId && q[i].senderId === senderId) || q[i].fromIp === fromIp)) {
+          q.splice(i, 1);
+        }
+      }
+    }
+    const ttlMs = isCallInviteWire(wire) ? INVITE_TTL_MS : TTL_MS;
+    if (q.length < 50) q.push({ fromIp, wire, senderId, at: now, ttlMs });
+  }
+
+  drainInbox(id) {
+    const mail = this.inbox.get(id);
+    if (!mail || mail.length === 0) return [];
+    const now = Date.now();
+    const out = [];
+    while (mail.length > 0) {
+      const m = mail.shift();
+      if (now - m.at <= (m.ttlMs || TTL_MS)) out.push(m);
+    }
+    this.inbox.delete(id);
+    return out;
+  }
+
   _deliverSignalToPeer(peer, fromIp, wire) {
     const c = this.busClients.get(peer.id);
     if (c && c.socket && !c.socket.destroyed) {
@@ -308,9 +365,7 @@ class TitanServerBus {
       sendWsBinary(c.socket, buildSisoFrame(OP_SIG, `${fromIp}|${wire}`));
       return true;
     }
-    if (!this.inbox.has(peer.id)) this.inbox.set(peer.id, []);
-    const q = this.inbox.get(peer.id);
-    if (q.length < 50) q.push({ fromIp, wire, at: Date.now() });
+    this._queueInboxSignal(peer.id, fromIp, wire);
     this.notifyWaiter(peer.id);
     return false;
   }
@@ -365,13 +420,7 @@ class TitanServerBus {
 
   flushWaiterPayload(id) {
     const out = [];
-    const mail = this.inbox.get(id);
-    if (mail && mail.length > 0) {
-      while (mail.length > 0) {
-        const m = mail.shift();
-        out.push(`M|${m.fromIp}|${m.wire}`);
-      }
-    }
+    for (const m of this.drainInbox(id)) out.push(`M|${m.fromIp}|${m.wire}`);
     for (const ev of this.drainHostEvents(id)) out.push(`Q|${ev}`);
     return out;
   }
@@ -413,7 +462,9 @@ class TitanServerBus {
     this.tx(REG_PEER_COUNT, 0, this.peers.size);
     for (const [k, mail] of this.inbox.entries()) {
       if (!mail || mail.length === 0) { this.inbox.delete(k); continue; }
-      while (mail.length > 0 && mail[0].at && (now - mail[0].at > TTL_MS)) mail.shift();
+      for (let i = mail.length - 1; i >= 0; i--) {
+        if (mail[i].at && (now - mail[i].at > (mail[i].ttlMs || TTL_MS))) mail.splice(i, 1);
+      }
       if (mail.length === 0) this.inbox.delete(k);
     }
     for (const [cid, c] of this.mediaClients.entries()) {

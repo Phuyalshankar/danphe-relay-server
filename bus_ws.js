@@ -63,14 +63,10 @@ function handleBusUpgrade(serverBus, req, socket, u) {
 
   // Flush peer list + offline inbox + pending QR events via TitanServerBus
   sendWsBinary(socket, buildSisoFrame(OP_PEERS, serverBus.buildPeerListText(id)));
-  const mail = serverBus.inbox.get(id);
-  if (mail && mail.length > 0) {
-    while (mail.length > 0) {
-      const m = mail.shift();
-      const gate = gateCodeForWire(m.wire);
-      if (gate > 0) serverBus.tx(REG_GATE_PULSE, gate, gate, rec);
-      sendWsBinary(socket, buildSisoFrame(OP_SIG, `${m.fromIp}|${m.wire}`));
-    }
+  for (const m of serverBus.drainInbox(id)) {
+    const gate = gateCodeForWire(m.wire);
+    if (gate > 0) serverBus.tx(REG_GATE_PULSE, gate, gate, rec);
+    sendWsBinary(socket, buildSisoFrame(OP_SIG, `${m.fromIp}|${m.wire}`));
   }
   for (const ev of serverBus.drainHostEvents(id)) {
     const gate = ev.startsWith('B|') ? 5 : 6;
