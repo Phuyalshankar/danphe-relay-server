@@ -527,7 +527,43 @@ class TitanServerBus {
     };
   }
 
-  applyAction(action, id) {
+  applyAction(action, id, extra) {
+    if (action === 'group_invite') {
+      const hostId = String((extra && extra.host) || '').trim();
+      const grp = String((extra && extra.group) || '').trim();
+      const isDev = Boolean(extra && (extra.dev === true || extra.dev === '1' || extra.dev === 1));
+      const targets = (extra && Array.isArray(extra.targets) ? extra.targets : []).map(s => String(s).trim()).filter(Boolean);
+      const hostPeer = this.peers.get(hostId);
+      if (!hostId || !grp || !hostPeer || targets.length === 0) return false;
+      const seq = () => (Date.now() % 90000000) + 10000000;
+      const inviteArg = isDev ? `${grp}|DEV` : grp;
+      const devFlag = isDev ? '1' : '0';
+      const memberWire = (fromId, mId, mNm, mIp) => `SIG|${seq()}|GRP_MEMBER|${fromId}|${grp}|${devFlag}|${mId}|${mNm}|${mIp}`;
+      for (const tid of targets) {
+        if (tid === hostId) continue;
+        const tp = this.peers.get(tid);
+        const inviteWire = `SIG|${seq()}|GRP_INVITE|${hostId}|${inviteArg}`;
+        if (tp) this._deliverSignalToPeer(tp, hostPeer.pubIp, inviteWire);
+        else this._queueInboxSignal(tid, hostPeer.pubIp, inviteWire);
+        const roster = [hostId, ...targets.filter(t => t !== tid)];
+        for (const oid of roster) {
+          const op = this.peers.get(oid);
+          if (!op) continue;
+          const mw = memberWire(hostId, oid, op.name || oid, op.lanIp || '');
+          if (tp) this._deliverSignalToPeer(tp, hostPeer.pubIp, mw);
+          else this._queueInboxSignal(tid, hostPeer.pubIp, mw);
+        }
+        const np = this.peers.get(tid);
+        const dw = memberWire(hostId, tid, (np && np.name) || tid, (np && np.lanIp) || '');
+        for (const oid of [hostId, ...targets.filter(t => t !== tid)]) {
+          const op = this.peers.get(oid);
+          if (op) this._deliverSignalToPeer(op, hostPeer.pubIp, dw);
+          else this._queueInboxSignal(oid, hostPeer.pubIp, dw);
+        }
+        this.logEvent(`ADMIN PROXY INVITE ${hostId} -> ${tid} (${grp})`);
+      }
+      return true;
+    }
     if (!['kick', 'block', 'unblock', 'clear_inbox'].includes(action)) return false;
     this.txStr(REG_ADMIN_ACT, 0, action, id);
     return true;

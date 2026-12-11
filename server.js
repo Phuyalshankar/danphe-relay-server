@@ -40,7 +40,7 @@ const server = http.createServer(async (req, res) => {
       pathname: u.pathname,
       logEvent: (m) => serverBus.logEvent(m),
       getSnapshot: () => serverBus.getSnapshot(),
-      applyAction: (a, id) => serverBus.applyAction(a, id)
+      applyAction: (a, id, extra) => serverBus.applyAction(a, id, extra)
     });
     if (adminRes !== null) return;
   } catch (err) {

@@ -232,6 +232,17 @@ function renderAdminHtml(adminUser) {
   </div>
 
   <div class="panel">
+    <h2><span>Group Invite (Proxy as Host TV)</span></h2>
+    <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+      <select id="giHost" class="btn"></select>
+      <input id="giGroup" class="btn" placeholder="Group name e.g. Ward-1" style="min-width:160px" />
+      <select id="giDev" class="btn"><option value="1">Device Group</option><option value="0">User Group</option></select>
+    </div>
+    <div id="giTargets" style="margin:10px 0;display:flex;flex-wrap:wrap;gap:6px"></div>
+    <button class="btn green" onclick="doGroupInvite()">Send Invite via Host</button>
+  </div>
+
+  <div class="panel">
     <h2><span>Active Media Streams (/media WebSocket)</span></h2>
     <div id="mediaBox"></div>
   </div>
@@ -270,6 +281,21 @@ async function doAction(action, id) {
   });
   refreshNow();
 }
+async function doGroupInvite() {
+  const host = document.getElementById('giHost').value;
+  const group = document.getElementById('giGroup').value.trim();
+  const dev = document.getElementById('giDev').value;
+  const targets = Array.from(document.querySelectorAll('#giTargets input:checked')).map(i => i.value).filter(id => id && id !== host);
+  if (!host || !group || targets.length === 0) { alert('Host, group name ra kamtimaa 1 target chhannuhos'); return; }
+  const r = await fetch('/admin/api/action', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'group_invite', id: '', host, group, dev, targets })
+  });
+  const j = await r.json().catch(() => ({}));
+  alert(j.ok ? 'Invite pathaiyo: ' + targets.join(', ') : 'Invite pathauna sakiena (host online chha?)');
+  refreshNow();
+}
 async function refreshNow() {
   try {
     const r = await fetch('/admin/api/state');
@@ -287,6 +313,16 @@ async function refreshNow() {
       : '<table><thead><tr><th>Device ID</th><th>Name</th><th>Public IP:Port</th><th>LAN IP</th><th>Seen</th><th>Control</th></tr></thead><tbody>' +
         d.peers.map(p => '<tr><td class="mono tag-ok">' + esc(p.id) + '</td><td>' + esc(p.name) + '</td><td class="mono">' + esc(p.pubIp) + ':' + p.pubPort + '</td><td class="mono">' + esc(p.lanIp || '-') + '</td><td>' + fmtAge(p.ageMs) + ' ago</td><td><button class="btn red" onclick="doAction(\\'block\\',\\'' + esc(p.id) + '\\')">Block</button></td></tr>').join('') +
         '</tbody></table>';
+
+    const hostSel = document.getElementById('giHost');
+    const tgtBox = document.getElementById('giTargets');
+    if (hostSel && tgtBox && hostSel.options.length !== d.peers.length) {
+      const prevHost = hostSel.value;
+      const checked = new Set(Array.from(tgtBox.querySelectorAll('input:checked')).map(i => i.value));
+      hostSel.innerHTML = d.peers.map(p => '<option value="' + esc(p.id) + '">' + esc(p.id) + ' (' + esc(p.name || '') + ')</option>').join('');
+      if (prevHost) hostSel.value = prevHost;
+      tgtBox.innerHTML = d.peers.map(p => '<label class="badge mono" style="cursor:pointer"><input type="checkbox" value="' + esc(p.id) + '"' + (checked.has(p.id) ? ' checked' : '') + '> ' + esc(p.id) + '</label>').join('') || '<div class="empty">No phones online.</div>';
+    }
 
     document.getElementById('mediaBox').innerHTML = d.media.length === 0
       ? '<div class="empty">No active WAN media calls.</div>'
@@ -386,7 +422,7 @@ async function handleAdminHttp(req, res, ctx) {
     }
     const raw = await readRequestBody(req);
     const body = parseBody(req, raw);
-    const ok = ctx.applyAction(String(body.action || ''), String(body.id || '').trim());
+    const ok = ctx.applyAction(String(body.action || ''), String(body.id || '').trim(), body);
     res.writeHead(200, { 'Content-Type': 'application/json' });
     return res.end(JSON.stringify({ ok }));
   }
